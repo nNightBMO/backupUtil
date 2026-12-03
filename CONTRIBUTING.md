@@ -20,7 +20,8 @@ sudo pacman -S --needed zstd pv age shellcheck     # или аналоги ва�
 ```bash
 python -m pytest -q
 bash tests/smoke.sh
-shellcheck -x -S warning backup.sh restore.sh tests/smoke.sh
+shellcheck -x -S warning backup.sh restore.sh audit-repo.sh tests/smoke.sh
+./audit-repo.sh --remote     # перед каждым push: секреты и личные данные в истории, что уйдёт на сервер
 ```
 
 CI запускает то же самое. Новые возможности сопровождайте тестами: для TUI — сценарий на Textual Pilot, для

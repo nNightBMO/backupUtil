@@ -32,7 +32,8 @@ def fake_archive(root: Path, name: str, volumes: int, uploaded: int, size: int) 
     for i in range(volumes):
         fn = f"a.tar.zst.{i:03d}"
         data = f"{name}{i}".encode()
-        (d / fn).write_bytes(data)
+        with open(d / fn, "wb") as f:                      # разреженный файл: размер настоящий, места на диске почти нет
+            f.truncate(size // volumes)
         sha = hashlib.sha256(data).hexdigest()
         lines.append(f"{sha}  {fn}")
         if i < uploaded:
@@ -43,6 +44,28 @@ def fake_archive(root: Path, name: str, volumes: int, uploaded: int, size: int) 
     st.mkdir(exist_ok=True)
     with open(st / "uploaded.jsonl", "a") as f:
         f.write("\n".join(recs) + ("\n" if recs else ""))
+
+
+def fake_projects_archive(root: Path) -> None:
+    """Директория projects, собранная одним большим архивом (режим whole) — для скриншота восстановления."""
+    d = root / "projects"
+    d.mkdir()
+    lines = []
+    for i in range(3):
+        fn = f"projects.tar.zst.{i:03d}"
+        data = f"projects{i}".encode()
+        with open(d / fn, "wb") as f:
+            f.truncate(1_800_000_000)
+        lines.append(f"{hashlib.sha256(data).hexdigest()}  {fn}")
+    (d / "projects.sha256").write_text("\n".join(lines) + "\n")
+    (d / "MANIFEST.txt").write_text("DATE=2026-11-07T21:40:00+05:00\nNAME=projects\nSOURCE=/home/user/projects\nMODE=whole\n"
+                                    "ENCRYPTED=0\nSET=projects.tar.zst|3|5400000000\n")
+    (root / ".state" / "restore-index").mkdir(parents=True, exist_ok=True)
+
+
+SAMPLE_PROJECTS = [("alpha", "d", 1_820_000_000), ("beta", "d", 312_000_000), ("dotfiles", "d", 4_200_000),
+                   ("game-jam", "d", 905_000_000), ("notes", "d", 2_100_000), ("website", "d", 164_000_000),
+                   ("TODO.md", "f", 3_400)]
 
 
 SAMPLE_LOG = [
@@ -86,6 +109,7 @@ async def main() -> None:
     fake_archive(root, "code", volumes=5, uploaded=5, size=642_100_000)
     fake_archive(root, "Documents", volumes=2, uploaded=1, size=2_100_000_000)
     fake_archive(root, ".config", volumes=1, uploaded=0, size=88_000_000)
+    fake_projects_archive(root)
 
     app = tui.BackupUtilApp(root, Demo(root))
     async with app.run_test(size=(128, 36)) as pilot:
@@ -102,6 +126,19 @@ async def main() -> None:
         app.query_one("#run-dry").value = False
         await pilot.pause(0.3)
         app.save_screenshot("tui-run.svg", str(OUT))
+        await switch(app, pilot, "tab-res")
+        t = app.query_one("#res-table")
+        t.move_cursor(row=next(i for i, a in enumerate(app.res_dirs) if a.name == "projects"))
+        await pilot.pause(0.3)
+        from bu_config import ListEntry
+        app.res_entries = [ListEntry("projects", k, sz, n) for n, k, sz in SAMPLE_PROJECTS]
+        app.res_view, app.res_set = "members", "projects"
+        app._render_res_entries()
+        app.query_one("#res-entries").select("m:alpha")
+        app.query_one("#res-entries").select("m:website")
+        app.set_status("#res-status", "Элементов на глубине 1: 7. Отметьте нужные и нажмите «Восстановить».")
+        await pilot.pause(0.4)
+        app.save_screenshot("tui-restore.svg", str(OUT))
         await switch(app, pilot, "tab-log")
         app.query_one("#log-view", RichLog).clear()
         app.log_history.clear()

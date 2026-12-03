@@ -11,6 +11,7 @@ tui.py — терминальный интерфейс backupUtil (Textual).
   Параметры   размер тома, уровень zstd, нарезка, ключ age, формат меток autoback
   Исключения  редактор excludes.txt
   Запуск      собрать / загрузить в Telegram / собрать и загрузить; статус архивов по директориям
+  Восстановление  выбрать архив, отметить нужные элементы (в т.ч. один проект из большого архива), куда распаковать
   Журнал      живой вывод сборки и загрузки (TUI не закрывается), история, остановка процесса
 
 Принцип: TUI — оболочка, а работу делают те же программы, что и в командной строке
@@ -36,7 +37,8 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 
-from bu_config import SENSITIVE_RE, Model, Source, expand, human_size
+from bu_config import (SENSITIVE_RE, ArchiveDir, ListEntry, Model, Source, expand, human_size, index_cache_path,
+                       list_archive_dirs, parse_listing, read_archive_dir)
 
 try:
     from rich.text import Text
@@ -293,6 +295,35 @@ def build_command(root: Path, mode: str, layout: str, dry: bool, delete_after: b
     return cmd
 
 
+def build_restore_command(root: Path, arch_dir: Path, mode: str = "restore", *, target: str | None = None,
+                          original: bool = False, sets: list[str] | None = None, members: list[str] | None = None,
+                          age_key: str = "", skip_old: bool = True, depth: int = 1, yes: bool = False) -> list[str]:
+    """Команда restore.sh. mode: restore | test | verify | list."""
+    cmd = [str(root / "restore.sh"), str(arch_dir)]
+    if mode == "verify":
+        cmd.append("--verify-only")
+    elif mode == "list":
+        cmd += ["--list", "--depth", str(depth)]
+    else:
+        if mode == "test":
+            cmd.append("--test")
+        elif original:
+            cmd.append("--original")
+        else:
+            cmd += ["--to", target or ""]
+        if mode == "restore" and skip_old:
+            cmd.append("--skip-old")
+        if yes:
+            cmd.append("--yes")
+    for name in sets or []:
+        cmd += ["--set", name]
+    for m in members or []:
+        cmd += ["--member", m]
+    if age_key:
+        cmd += ["--age-key", age_key]
+    return cmd
+
+
 def infer_level(text: str) -> str:
     if "[ERR]" in text or text.startswith(("Traceback", "FAIL")) or "СТОП" in text:
         return "err"
@@ -491,7 +522,7 @@ class SourceEditModal(ModalScreen):
 
 HELP_TEXT = """\
 Ctrl+S  сохранить всё      Ctrl+Q  выйти      F5  журнал
-Вкладки: Источники · Топики · Telegram · Параметры · Исключения · Запуск · Журнал
+Вкладки: Источники · Топики · Telegram · Параметры · Исключения · Запуск · Восстановление · Журнал
 
 Источники:  a — добавить из дерева, p — по пути, e — изменить, d — удалить
 Топики:     «Загрузить топики» подтягивает список из группы; клавиша t или кнопка «Назначить топик».
@@ -500,6 +531,10 @@ Telegram:   «Войти» на время открывает терминал (
             «Проверить» пошагово диагностирует сеть, сессию, аккаунт и группу — шаги видны в «Журнале».
 Запуск:     собрать / загрузить в Telegram / всё сразу. TUI не закрывается: вывод идёт в «Журнал»,
             остановить процесс можно кнопкой там же.
+
+Восстановление: выберите архив слева сверху; для директории «элемент = архив» отметьте нужные архивы, а для
+            собранной целиком нажмите «Показать содержимое» и отметьте нужные проекты/папки (или впишите путь).
+            По умолчанию файлы кладутся в ~/restored/<имя> и существующие не перезаписываются.
 
 Всё, что делает TUI, пишется в .state/tui.log — приложите его к сообщению об ошибке.
 Файлы: backup.conf, backup.env, telegram.toml (chmod 600), excludes.txt — лежат рядом со скриптами.
@@ -542,6 +577,13 @@ class BackupUtilApp(App):
     #run-src { height: 10; }
     #log-view { height: 1fr; border: round $primary-darken-2; }
     #log-progress { height: auto; color: $warning; }
+    #res-cols { height: 1fr; }
+    #res-left { width: 3fr; height: 100%; padding-right: 1; }
+    #res-right { width: 2fr; height: 100%; }
+    #res-table { height: 7; min-height: 4; }
+    #res-entries { height: 1fr; min-height: 5; }
+    .narrow { width: 12; margin-right: 1; }
+    .wide { width: 100%; margin-top: 1; }
     #cols { height: 1fr; }
     #cols > Vertical { width: 1fr; height: 100%; padding-right: 1; }
     """
@@ -570,6 +612,15 @@ class BackupUtilApp(App):
         self.log_history: list[tuple[str, str]] = []
         self.status_texts: dict[str, str] = {}
         self.log_path = Path(root) / ".state" / "tui.log"
+        # восстановление
+        self.res_dirs: list[ArchiveDir] = []
+        self.res_extra: list[Path] = []
+        self.res_sel: ArchiveDir | None = None
+        self.res_view = "sets"            # sets — список архивов; members — содержимое одного архива
+        self.res_set = ""
+        self.res_entries: list[ListEntry] = []
+        self.res_target_touched = False
+        self.res_default_target = ""
 
     # ------------------------------------------------------------------ раскладка
     def compose(self) -> ComposeResult:
@@ -674,6 +725,40 @@ class BackupUtilApp(App):
                                 classes="dlg-title field")
                     yield SelectionList[str](id="run-src")
                     yield Static(id="run-cmd", classes="hint", markup=False)
+            with TabPane("Восстановление", id="tab-res"):
+                with Horizontal(id="res-cols"):
+                    with Vertical(id="res-left"):
+                        yield Label("1. Откуда (папки с архивами)", classes="dlg-title")
+                        yield DataTable(id="res-table", cursor_type="row", zebra_stripes=True)
+                        with Horizontal(classes="btnrow"):
+                            yield Button("Другая папка с томами…", id="res-other")
+                            yield Button("Обновить список", id="res-refresh")
+                        yield Static(id="res-info", classes="hint", markup=False)
+                        yield Label("2. Что восстановить", classes="dlg-title")
+                        with Horizontal(classes="btnrow"):
+                            yield Button("Показать содержимое", id="res-list", variant="primary")
+                            yield Input(value="1", id="res-depth", placeholder="глубина", classes="narrow")
+                            yield Button("← к архивам", id="res-back", disabled=True)
+                            yield Button("Всё", id="res-all")
+                            yield Button("Снять", id="res-none")
+                        yield SelectionList[str](id="res-entries")
+                        yield Input(id="res-manual", placeholder="или пути внутри архива через запятую: alpha, beta/src, README.md")
+                    with VerticalScroll(id="res-right"):
+                        yield Label("3. Куда распаковать", classes="dlg-title")
+                        with RadioSet(id="res-dest"):
+                            yield RadioButton("в папку:", id="dst-dir", value=True)
+                            yield RadioButton("в исходную директорию (поверх существующего)", id="dst-orig")
+                        yield Input(id="res-target", placeholder="~/restored/имя")
+                        with Horizontal(classes="swrow"):
+                            yield Switch(value=True, id="res-skip")
+                            yield Label(" Не перезаписывать существующие (--skip-old)", markup=False)
+                        yield Label("Ключ age (для зашифрованных архивов)", classes="field")
+                        yield Input(id="res-key", placeholder="путь к приватному ключу")
+                        yield Button("Восстановить", id="res-go", variant="success", classes="wide")
+                        yield Button("Проверить sha256", id="res-verify", classes="wide")
+                        yield Button("Пробная распаковка (без записи)", id="res-test", classes="wide")
+                        yield Static(id="res-status", classes="hint", markup=False)
+                        yield Static(id="res-cmd", classes="hint", markup=False)
             with TabPane("Журнал", id="tab-log"):
                 yield RichLog(id="log-view", wrap=True, markup=False, highlight=False, max_lines=20000)
                 yield Static(id="log-progress", markup=False)
@@ -691,6 +776,7 @@ class BackupUtilApp(App):
         self.query_one("#src-table", DataTable).add_columns("Имя", "Путь", "Режим", "Шифр.", "sudo", "Топик")
         self.query_one("#top-table", DataTable).add_columns("Имя", "Топик", "Как определён")
         self.query_one("#grp-table", DataTable).add_columns("ID", "Название")
+        self.query_one("#res-table", DataTable).add_columns("Папка", "Режим", "Архивов", "Собрано", "Размер", "age", "Состояние")
         self.refresh_all()
         self._update_title()
         try:
@@ -800,6 +886,7 @@ class BackupUtilApp(App):
         self.refresh_topics()
         self.refresh_run()
         self.refresh_preview()
+        self.refresh_restore()
 
     def _topic_cell(self, s: Source) -> str:
         tid, how = self.model.resolve_topic(s.effective_name(), self.titles)
@@ -867,6 +954,11 @@ class BackupUtilApp(App):
     def _input_changed(self, event: Input.Changed) -> None:
         spec = INPUT_FIELDS.get(event.input.id or "")
         if not spec:
+            if (event.input.id or "") == "res-target":
+                # значение по умолчанию, подставленное программой, — не «ручной ввод» (событие приходит позже подстановки)
+                self.res_target_touched = event.value != self.res_default_target
+            if (event.input.id or "").startswith("res-"):
+                self.update_res_preview()
             return
         store = getattr(self.model, spec[0])
         if store.get(spec[1], "") != event.value:
@@ -886,6 +978,8 @@ class BackupUtilApp(App):
                 self.touch()
         elif sid.startswith("run-"):
             self.update_run_preview()
+        elif sid == "res-skip":
+            self.update_res_preview()
         elif sid == "log-follow":
             self.query_one("#log-view", RichLog).auto_scroll = event.value
 
@@ -898,10 +992,14 @@ class BackupUtilApp(App):
     @on(RadioSet.Changed)
     def _radio_changed(self, event: RadioSet.Changed) -> None:
         self.update_run_preview()
+        self.update_res_preview()
 
     @on(SelectionList.SelectedChanged)
     def _sel_changed(self, event: SelectionList.SelectedChanged) -> None:
-        self.update_run_preview()
+        if event.selection_list.id == "res-entries":
+            self.update_res_preview()
+        else:
+            self.update_run_preview()
 
     # ------------------------------------------------------------------ вкладка «Запуск»
     def _radio_value(self, rs_id: str, prefix: str) -> str:
@@ -1069,10 +1167,10 @@ class BackupUtilApp(App):
 
     def _net_guard(self) -> bool:
         if self.busy:
-            self.say("Идёт сборка/загрузка: сессия Telegram занята — дождитесь завершения", "warning")
+            self.say("Идёт сборка, загрузка или восстановление — дождитесь завершения (или остановите в «Журнале»)", "warning")
             return False
         if self.net_busy:
-            self.say("Предыдущий запрос к Telegram ещё выполняется", "warning")
+            self.say("Предыдущая фоновая операция ещё выполняется", "warning")
             return False
         return True
 
@@ -1309,7 +1407,7 @@ class BackupUtilApp(App):
             self.say("Процесс уже выполняется — дождитесь завершения или остановите его в «Журнале»", "warning")
             return
         if self.net_busy:
-            self.say("Дождитесь завершения запроса к Telegram", "warning")
+            self.say("Дождитесь завершения фоновой операции", "warning")
             return
         selected = list(self.query_one("#run-src", SelectionList).selected)
         if not selected:
@@ -1362,7 +1460,7 @@ class BackupUtilApp(App):
         self.query_one("#log-stop", Button).disabled = not running
         self._update_title()
 
-    async def _execute(self, title: str, argv: list[str]) -> None:
+    async def _execute(self, title: str, argv: list[str]) -> int | None:
         self.show_tab("tab-log")        # сначала уводим фокус с кнопок запуска, затем блокируем их
         self.busy = True
         self._set_running_ui(True)
@@ -1392,6 +1490,329 @@ class BackupUtilApp(App):
             self.set_status("#log-status", f"✗ {title}: {why}")
             self.say(f"{title}: {why} — см. «Журнал»", "error")
         self.refresh_all()
+        return code
+
+    # ------------------------------------------------------------------ вкладка «Восстановление»
+    def refresh_restore(self) -> None:
+        t = self.query_one("#res-table", DataTable)
+        keep = self.res_sel.path if self.res_sel else None
+        self.res_dirs = list_archive_dirs(self.model.root, self.res_extra)
+        t.clear()
+        for i, a in enumerate(self.res_dirs):
+            t.add_row(cell(a.name), cell(a.mode), cell(len(a.sets)), cell(a.date or "—"), cell(human_size(a.total_bytes)),
+                      cell("да" if a.encrypted else ""), cell(f"не хватает томов: {a.missing}" if a.missing else "готов"),
+                      key=str(i))
+        if not self.res_dirs:
+            self.res_sel = None
+            self._render_res_entries()
+            return
+        idx = next((i for i, a in enumerate(self.res_dirs) if keep and a.path == keep), 0)
+        t.move_cursor(row=idx)
+        self._res_select(idx)
+
+    @on(DataTable.RowHighlighted, "#res-table")
+    def _res_row(self, event: DataTable.RowHighlighted) -> None:
+        t = self.query_one("#res-table", DataTable)
+        if event.cursor_row == t.cursor_row:        # устаревшие события от пересборки таблицы игнорируем
+            self._res_select(event.cursor_row)
+
+    def _res_select(self, idx: int) -> None:
+        if not (0 <= idx < len(self.res_dirs)):
+            return
+        a = self.res_dirs[idx]
+        if self.res_sel is not None and self.res_sel.path == a.path:
+            self.res_sel = a                           # тот же архив: состояние выбора не сбрасываем
+            self._render_res_info()
+            return
+        self.res_sel = a
+        self.res_view, self.res_set, self.res_entries = "sets", "", []
+        if not self.res_target_touched:
+            self.res_default_target = f"~/restored/{a.name}"
+            self.query_one("#res-target", Input).value = self.res_default_target
+        key = self.model.root / ".secrets" / "age.key"
+        kin = self.query_one("#res-key", Input)
+        if a.encrypted and not kin.value.strip() and key.exists():
+            kin.value = str(key)
+        self._render_res_entries()
+
+    def _render_res_info(self) -> None:
+        a = self.res_sel
+        if a is None:
+            text = "Нет собранных архивов. Соберите их на вкладке «Запуск» или укажите папку с томами (например, скачанную из Telegram)."
+        else:
+            how = ("каждый элемент директории — отдельный архив: отметьте нужные" if a.mode == "items" else
+                   "директория собрана одним архивом: «Показать содержимое» раскроет её, затем отметьте нужные элементы")
+            warn = f"  ВНИМАНИЕ: не хватает томов: {a.missing} (скачайте их в {a.path})." if a.missing else ""
+            text = f"{a.name}: {how}. Источник: {a.source or 'неизвестен'}.{warn}"
+        self.query_one("#res-info", Static).update(text)
+
+    def _render_res_entries(self) -> None:
+        sl = self.query_one("#res-entries", SelectionList)
+        sl.clear_options()
+        a = self.res_sel
+        self._render_res_info()
+        self.query_one("#res-back", Button).disabled = self.res_view != "members"
+        if a is None:
+            self.update_res_preview()
+            return
+        opts = []
+        if self.res_view == "sets":
+            for s in a.sets:
+                label = f"{s.name}   —   томов {len(s.volumes)}, {human_size(s.bytes)}"
+                if s.missing:
+                    label += f"   [нет томов: {s.missing}]"
+                if s.encrypted:
+                    label += "   · age"
+                opts.append((Text(label), f"set:{s.name}", False))
+        else:
+            limit = 3000
+            for e in self.res_entries[:limit]:
+                mark, tail = ("▸ ", "/") if e.kind == "d" else ("· ", "")
+                opts.append((Text(f"{mark}{e.path}{tail}   ({human_size(e.size)})"), f"m:{e.path}", False))
+            if len(self.res_entries) > limit:
+                self.set_status("#res-status", f"Показаны первые {limit} из {len(self.res_entries)} элементов — "
+                                               "остальные впишите путём в поле ниже")
+        sl.add_options(opts)
+        self.update_res_preview()
+
+    @on(Button.Pressed, "#res-refresh")
+    def _res_refresh(self) -> None:
+        self.refresh_restore()
+        self.say("Список обновлён")
+
+    @on(Button.Pressed, "#res-other")
+    def _res_other(self) -> None:
+        def picked(path: str | None) -> None:
+            if not path:
+                return
+            p = expand(path)
+            a = read_archive_dir(p)
+            if a is None:
+                self.say(f"В {p} нет архивов: нужен ровно один файл <имя>.sha256 и тома рядом", "error")
+                return
+            if p not in self.res_extra:
+                self.res_extra.append(p)
+            self.res_sel = None
+            self.refresh_restore()
+            self.say(f"Добавлено: {a.name} ({len(a.sets)} архив(ов))")
+
+        self.push_screen(PromptModal("Папка с томами (где лежит <имя>.sha256)", value="~/Downloads/", placeholder="~/Downloads/code"),
+                         picked)
+
+    @on(Button.Pressed, "#res-all")
+    def _res_select_all(self) -> None:
+        self.query_one("#res-entries", SelectionList).select_all()
+
+    @on(Button.Pressed, "#res-none")
+    def _res_select_none(self) -> None:
+        self.query_one("#res-entries", SelectionList).deselect_all()
+
+    @on(Button.Pressed, "#res-back")
+    def _res_back(self) -> None:
+        self.res_view, self.res_set, self.res_entries = "sets", "", []
+        self.set_status("#res-status", "")
+        self._render_res_entries()
+
+    def _res_depth(self) -> int:
+        raw = self.query_one("#res-depth", Input).value.strip()
+        return int(raw) if raw.isdigit() and int(raw) >= 1 else 1
+
+    def _res_age_key(self, a: ArchiveDir) -> str | None:
+        """Путь к ключу age или '' если архив не зашифрован; None — ключ нужен, но не указан/не найден."""
+        if not a.encrypted:
+            return ""
+        raw = self.query_one("#res-key", Input).value.strip()
+        if not raw or not expand(raw).is_file():
+            return None
+        return str(expand(raw))
+
+    def _res_selection(self) -> tuple[list[str], list[str], str] | None:
+        """(наборы, элементы, описание) по выбору в списке и ручному вводу; None — выбор некорректен."""
+        sel = list(self.query_one("#res-entries", SelectionList).selected)
+        manual = [m.strip() for m in re.split(r"[,\n]", self.query_one("#res-manual", Input).value) if m.strip()]
+        a = self.res_sel
+        if self.res_view == "sets":
+            sets = [v[4:] for v in sel if v.startswith("set:")]
+            if not sets and not manual:
+                return [], [], f"всё: {len(a.sets) if a else 0} архив(ов)"
+            what = []
+            if sets:
+                what.append("архивы: " + ", ".join(sets))
+            if manual:
+                what.append("элементы: " + ", ".join(manual))
+            return sets, manual, "; ".join(what)
+        members = [v[2:] for v in sel if v.startswith("m:")] + manual
+        if not members:
+            return None
+        return ([self.res_set] if self.res_set else []), members, "элементы: " + ", ".join(members) + (
+            f" (из архива {self.res_set})" if self.res_set else "")
+
+    def _res_target(self, a: ArchiveDir) -> tuple[str | None, bool, Path | None]:
+        """(--to, original, фактический путь). Путь None — цель не задана."""
+        if self.query_one("#dst-orig", RadioButton).value:
+            return None, True, Path(a.source) if a.source else None
+        raw = self.query_one("#res-target", Input).value.strip()
+        if not raw:
+            return "", False, None
+        return str(expand(raw)), False, expand(raw)        # ~ раскрываем здесь: restore.sh получает готовый путь
+
+    def update_res_preview(self) -> None:
+        try:
+            a = self.res_sel
+            if a is None:
+                self.query_one("#res-cmd", Static).update("")
+                return
+            selection = self._res_selection()
+            if selection is None:
+                self.query_one("#res-cmd", Static).update("Отметьте элементы в списке или впишите путь внутри архива")
+                return
+            sets, members, _ = selection
+            target, original, _p = self._res_target(a)
+            cmd = build_restore_command(self.model.root, a.path, "restore", target=target, original=original, sets=sets,
+                                        members=members, age_key=self._res_age_key(a) or "",
+                                        skip_old=self.query_one("#res-skip", Switch).value)
+            self.query_one("#res-cmd", Static).update("Команда: " + " ".join(shlex.quote(c) for c in cmd))
+        except Exception:  # noqa: BLE001 — интерфейс ещё не собран
+            return
+
+    # ---- список содержимого архива
+    @on(Button.Pressed, "#res-list")
+    def _res_list(self) -> None:
+        a = self.res_sel
+        if a is None:
+            self.say("Сначала выберите папку с архивами", "warning")
+            return
+        if self.res_view == "members":
+            set_name = self.res_set
+        else:
+            picked = [v[4:] for v in self.query_one("#res-entries", SelectionList).selected if v.startswith("set:")]
+            if len(a.sets) == 1:
+                set_name = a.sets[0].name
+            elif len(picked) == 1:
+                set_name = picked[0]
+            else:
+                self.say("Отметьте один архив, содержимое которого показать", "warning")
+                return
+        if a.missing:
+            self.say(f"Не хватает томов: {a.missing} — сначала скачайте их", "error")
+            return
+        key = self._res_age_key(a)
+        if key is None:
+            self.say("Архив зашифрован: укажите файл ключа age", "error")
+            return
+        if self._net_guard():
+            depth = self._res_depth()
+            self.run_worker(self._net_job("Чтение содержимого архива", "#res-status",
+                                          lambda: self._res_list_job(a, set_name, depth, key),
+                                          partial(self._res_listed, set_name)),
+                            exclusive=True, group="res", exit_on_error=False)
+
+    async def _res_list_job(self, a: ArchiveDir, set_name: str, depth: int, key: str) -> list[ListEntry]:
+        cache = index_cache_path(self.model.root, a, depth, set_name)
+        if cache.exists():
+            self.log_line("dim", f"Содержимое взято из кэша: {cache.name}")
+            return parse_listing(cache.read_text(encoding="utf-8"))
+        argv = build_restore_command(self.model.root, a.path, "list", sets=[set_name] if set_name else [], age_key=key,
+                                     depth=depth)
+        self.log_line("dim", "$ " + shlex.join(argv))
+        self.set_status("#res-status", "Читаю архив целиком (один раз, результат запоминается)…")
+        rc, out = await run_capture(argv, self.model.root, self._proc_line, 7200)
+        if rc != 0:
+            raise RuntimeError(f"restore.sh --list завершился с кодом {rc}; подробности — в журнале")
+        entries = parse_listing(out)
+        cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = cache.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(out)
+        os.replace(tmp, cache)
+        return entries
+
+    def _res_listed(self, set_name: str, entries: list[ListEntry]) -> None:
+        self.res_entries = entries
+        self.res_view, self.res_set = "members", set_name
+        self._render_res_entries()
+        self.set_status("#res-status", f"Элементов на глубине {self._res_depth()}: {len(entries)}. Отметьте нужные и нажмите «Восстановить».")
+        self.log_line("ok", f"✓ Содержимое архива: {len(entries)} элементов")
+
+    # ---- проверка / пробная распаковка / восстановление
+    @on(Button.Pressed, "#res-verify")
+    def _res_verify(self) -> None:
+        self.run_worker(self._res_flow("verify"), exclusive=True, group="run", exit_on_error=False)
+
+    @on(Button.Pressed, "#res-test")
+    def _res_test(self) -> None:
+        self.run_worker(self._res_flow("test"), exclusive=True, group="run", exit_on_error=False)
+
+    @on(Button.Pressed, "#res-go")
+    def _res_go(self) -> None:
+        self.run_worker(self._res_flow("restore"), exclusive=True, group="run", exit_on_error=False)
+
+    async def _res_flow(self, kind: str) -> None:
+        try:
+            await self._res_flow_inner(kind)
+        except asyncio.CancelledError:
+            raise
+        except BaseException as e:  # noqa: BLE001
+            self.log_line("err", "Сбой восстановления:\n" + "".join(traceback.format_exception(type(e), e, e.__traceback__)))
+            self.say(f"Сбой восстановления: {e!r}", "error")
+            self.busy = False
+            self._set_running_ui(False)
+
+    async def _res_flow_inner(self, kind: str) -> None:
+        if self.busy or self.net_busy:
+            self.say("Дождитесь завершения текущей операции (или остановите её в «Журнале»)", "warning")
+            return
+        a = self.res_sel
+        if a is None:
+            self.say("Выберите папку с архивами", "warning")
+            return
+        if a.missing:
+            self.say(f"Не хватает томов: {a.missing}. Скачайте их из Telegram в {a.path} и нажмите «Обновить список»", "error")
+            return
+        selection = self._res_selection()
+        if selection is None:
+            self.say("Отметьте элементы в списке или впишите путь внутри архива", "warning")
+            return
+        sets, members, what = selection
+        key = self._res_age_key(a)
+        if key is None:
+            self.say("Архив зашифрован: укажите существующий файл ключа age", "error")
+            return
+
+        if kind == "verify":
+            await self._execute("Проверка sha256", build_restore_command(self.model.root, a.path, "verify", sets=sets))
+            return
+        if kind == "test":
+            await self._execute("Пробная распаковка (без записи)",
+                                build_restore_command(self.model.root, a.path, "test", sets=sets, members=members, age_key=key))
+            return
+
+        target, original, target_path = self._res_target(a)
+        if target_path is None:
+            self.say("Укажите, куда распаковать" if not original else "В манифесте нет исходного пути", "error")
+            return
+        skip = self.query_one("#res-skip", Switch).value
+        home = Path.home().resolve()
+        outside_home = not (target_path == home or home in target_path.parents)
+        if outside_home and not await self._ensure_sudo():
+            self.log_line("err", "Восстановление отменено: sudo не подтверждён")
+            self.show_tab("tab-log")
+            return
+        danger = original or not skip
+        ans = await self.push_screen_wait(ConfirmModal(
+            "Распаковка ПОВЕРХ исходной директории" if original else "Восстановить файлы?",
+            f"Из: {a.name}\nЧто: {what}\nКуда: {target_path}\n"
+            + ("Существующие файлы будут ПЕРЕЗАПИСАНЫ." if not skip else "Существующие файлы не перезаписываются."),
+            [("Восстановить", "yes", "error" if danger else "primary"), ("Отмена", "no", "default")]))
+        if ans != "yes":
+            self.log_line("warn", "Восстановление отменено пользователем")
+            return
+        argv = build_restore_command(self.model.root, a.path, "restore", target=target, original=original, sets=sets,
+                                     members=members, age_key=key, skip_old=skip, yes=True)
+        code = await self._execute("Восстановление", argv)
+        if code == 0:
+            self.log_line("ok", f"✓ Файлы восстановлены в: {target_path}")
 
     # ------------------------------------------------------------------ вкладка «Журнал»
     @on(Button.Pressed, "#log-stop")

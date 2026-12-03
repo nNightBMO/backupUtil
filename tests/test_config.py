@@ -1,5 +1,4 @@
 """Тесты слоя конфигурации: чтение/запись всех файлов, валидация, совпадение с tg_upload."""
-import os
 import stat
 import tomllib
 
@@ -164,3 +163,79 @@ def test_archive_status(root):
     bad = {"key": "-100|11|code/a.tar.zst.000", "sha256": "0" * 64}              # другой sha — не считается загруженным
     (root / ".state" / "uploaded.jsonl").write_text(json.dumps(rec) + "\n" + json.dumps(bad) + "\nмусор\n")
     assert m.archive_status("code")["uploaded"] == 1
+
+
+# =========================================================================== архивы для восстановления
+def make_set_dir(root, name, sets, *, mode="items", enc=False, drop=0):
+    import hashlib
+    d = root / name
+    d.mkdir(parents=True)
+    lines, setlines = [], []
+    for base, n in sets.items():
+        for i in range(n):
+            fn, data = f"{base}.{i:03d}", f"{base}{i}".encode()
+            lines.append(f"{hashlib.sha256(data).hexdigest()}  {fn}")
+            if drop > 0:
+                drop -= 1
+            else:
+                (d / fn).write_bytes(data)
+        setlines.append(f"SET={base}|{n}|{n * 77}")
+    (d / f"{name}.sha256").write_text("\n".join(lines) + "\n")
+    (d / "MANIFEST.txt").write_text(f"DATE=2026-11-07T10:00:00+05:00\nNAME={name}\nSOURCE=/src/{name}\nMODE={mode}\n"
+                                    f"ENCRYPTED={int(enc)}\n" + "\n".join(setlines) + "\n")
+    return d
+
+
+def test_read_archive_dir(root):
+    d = make_set_dir(root, "code", {"a.tar.zst": 2, "b.tar.zst": 1})
+    a = B.read_archive_dir(d)
+    assert (a.name, a.mode, a.source, a.date, a.encrypted, a.has_manifest) == ("code", "items", "/src/code", "07.11.2026", False, True)
+    assert [(s.name, len(s.volumes), s.bytes, s.missing) for s in a.sets] == [("a", 2, 20, 0), ("b", 1, 10, 0)]
+    assert a.missing == 0 and a.total_bytes > 0
+
+
+def test_read_archive_dir_missing_volumes_use_manifest_sizes(root):
+    a = B.read_archive_dir(make_set_dir(root, "gone", {"x.tar.zst": 3}, drop=2))
+    assert a.missing == 2 and a.sets[0].bytes == 3 * 77
+
+
+def test_read_archive_dir_without_manifest_and_encrypted(root):
+    d = make_set_dir(root, "tg", {"a.tar.zst.age": 1, "b.tar.zst.age": 1})
+    (d / "MANIFEST.txt").unlink()
+    a = B.read_archive_dir(d)
+    assert a.mode == "items" and a.encrypted and not a.has_manifest and a.source == ""       # режим угадан по числу наборов
+    single = B.read_archive_dir(make_set_dir(root, "one", {"o.tar.zst": 1}))
+    (root / "one" / "MANIFEST.txt").unlink()
+    assert B.read_archive_dir(root / "one").mode == "whole" and single is not None
+
+
+def test_read_archive_dir_rejects_non_archives(root):
+    (root / "empty").mkdir()
+    assert B.read_archive_dir(root / "empty") is None
+    (root / "two").mkdir()
+    (root / "two" / "a.sha256").write_text("x")
+    (root / "two" / "b.sha256").write_text("x")
+    assert B.read_archive_dir(root / "two") is None
+
+
+def test_list_archive_dirs_skips_reserved_and_adds_extra(root, tmp_path):
+    make_set_dir(root, "code", {"a.tar.zst": 1})
+    (root / ".state").mkdir()
+    (root / "docs").mkdir()
+    extra = make_set_dir(tmp_path / "elsewhere", "fromtg", {"x.tar.zst": 1})
+    names = [a.name for a in B.list_archive_dirs(root, [extra, extra])]
+    assert names == ["code", "fromtg"]
+
+
+def test_parse_listing_and_cache_key(root):
+    assert B.parse_listing("s\td\t10\ta b\nмусор\ns\tf\tx\tbad\ns\tf\t4\tdir/f.txt\n") == [
+        B.ListEntry("s", "d", 10, "a b"), B.ListEntry("s", "f", 4, "dir/f.txt")]
+    a = B.read_archive_dir(make_set_dir(root, "c", {"a.tar.zst": 1}))
+    p1, p2 = B.index_cache_path(root, a, 1, ""), B.index_cache_path(root, a, 2, "")
+    assert p1 != p2 and p1.parent == root / ".state" / "restore-index"
+    (root / "c" / "c.sha256").write_text("0" * 64 + "  a.tar.zst.000\n")                    # набор изменился → ключ другой
+    assert B.index_cache_path(root, B.read_archive_dir(root / "c"), 1, "") != p1
+
+
+def test_safe_name_matches_shell_rule():
+    assert B.safe_name(".config") == "dot_config" and B.safe_name("my proj ё") == "my_proj_ё" and B.safe_name("plain") == "plain"

@@ -52,6 +52,16 @@ if ./restore.sh code --verify-only >/dev/null 2>&1; then fail "поврежде�
 ./restore.sh code --to "$work/r4" --only projB --verify-only >/dev/null || fail "проверка должна касаться только выбранного"
 cp "$work/bak" code/projA.tar.zst.001
 
+echo "== выборочное восстановление: один элемент из архива по элементам и из одного большого архива"
+./backup.sh build code --whole --volume-size 1M >/dev/null
+./restore.sh code --to "$work/m1" --member projA >/dev/null || fail "--member из whole-архива"
+[[ -f "$work/m1/projA/main.py" && ! -e "$work/m1/projB" && ! -e "$work/m1/README.md" ]] || fail "--member: лишнее или недостающее"
+out="$(./restore.sh code --list --depth 1 2>/dev/null)"; grep -qP '\tprojA$' <<<"$out" || fail "--list не показал projA"
+if ./restore.sh code --to "$work/m2" --member нет-такого >/dev/null 2>&1; then fail "несуществующий элемент должен давать ошибку"; fi
+./backup.sh build code --items --volume-size 1M >/dev/null
+./restore.sh code --to "$work/m3" --set projA >/dev/null || fail "--set"
+[[ -f "$work/m3/projA/main.py" && ! -e "$work/m3/projB" ]] || fail "--set: лишнее"
+
 echo "== пересборка: исчезнувший элемент и смена режима"
 rm -rf "$HOME/code/projB"
 ./backup.sh build code >/dev/null

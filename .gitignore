@@ -17,6 +17,7 @@
 !/SECURITY.md
 !/backup.sh
 !/restore.sh
+!/audit-repo.sh
 !/tg_upload.py
 !/tui.py
 !/bu_config.py

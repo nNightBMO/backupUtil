@@ -16,7 +16,7 @@ import json
 import os
 import re
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # Имена, которые нельзя использовать для папок архивов (совпадает с RESERVED в backup.sh)
@@ -439,3 +439,132 @@ class Model:
         if len(hits) > 1:
             return None, "неоднозначно"
         return None, ("нет топика" if titles else "авто по названию")
+
+
+# =========================================================================== архивы для восстановления
+SET_RE = re.compile(r"^(?P<name>.+?)\.tar\.zst(?P<age>\.age)?$")
+
+
+def safe_name(s: str) -> str:
+    """Имя файла архива из имени элемента (как safe_name в backup.sh и restore.sh)."""
+    s = s.replace(" ", "_")
+    return "dot_" + s[1:] if s.startswith(".") else s
+
+
+@dataclass
+class ArchiveSet:
+    name: str                 # projA (из projA.tar.zst[.age])
+    base: str                 # projA.tar.zst
+    volumes: list[str]
+    bytes: int = 0
+    missing: int = 0          # сколько томов отсутствует на диске (например, удалены после выгрузки)
+    encrypted: bool = False
+
+
+@dataclass
+class ArchiveDir:
+    path: Path
+    name: str
+    source: str = ""
+    mode: str = "whole"       # items | whole
+    encrypted: bool = False
+    date: str = ""
+    has_manifest: bool = False
+    sets: list[ArchiveSet] = field(default_factory=list)
+    sha_text: str = ""
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(s.bytes for s in self.sets)
+
+    @property
+    def missing(self) -> int:
+        return sum(s.missing for s in self.sets)
+
+
+def read_archive_dir(path: Path) -> "ArchiveDir | None":
+    """Описание папки с архивами (по <имя>.sha256 и MANIFEST.txt). None — это не папка с архивами."""
+    path = Path(path)
+    shas = sorted(path.glob("*.sha256"))
+    if len(shas) != 1:
+        return None
+    sha_text = shas[0].read_text(encoding="utf-8", errors="replace")
+    groups: dict[str, list[str]] = {}
+    for line in sha_text.splitlines():
+        m = re.match(r"^([0-9a-f]{64}) [ *](.+)$", line)
+        if m:
+            fn = m.group(2)
+            groups.setdefault(re.sub(r"\.\d{3}$", "", fn), []).append(fn)
+    if not groups:
+        return None
+    info: dict[str, str] = {}
+    set_bytes: dict[str, int] = {}
+    mf = path / "MANIFEST.txt"
+    if mf.exists():
+        for line in mf.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                if k == "SET":
+                    parts = v.split("|")
+                    if len(parts) == 3 and parts[2].isdigit():
+                        set_bytes[parts[0]] = int(parts[2])
+                else:
+                    info.setdefault(k.strip(), v.strip())
+    sets: list[ArchiveSet] = []
+    for base in sorted(groups):
+        vols = sorted(groups[base])
+        m = SET_RE.match(base)
+        missing = sum(1 for v in vols if not (path / v).exists())
+        on_disk = sum((path / v).stat().st_size for v in vols if (path / v).exists())
+        sets.append(ArchiveSet(name=m.group("name") if m else base, base=base, volumes=vols,
+                               bytes=on_disk if not missing else set_bytes.get(base, on_disk), missing=missing,
+                               encrypted=bool(m and m.group("age"))))
+    date = info.get("DATE", "")[:10]
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+        date = f"{date[8:]}.{date[5:7]}.{date[:4]}"
+    mode = info.get("MODE") or ("items" if len(sets) > 1 else "whole")
+    return ArchiveDir(path=path, name=info.get("NAME") or path.name, source=info.get("SOURCE", ""), mode=mode,
+                      encrypted=info.get("ENCRYPTED") == "1" or any(s.encrypted for s in sets), date=date,
+                      has_manifest=mf.exists(), sets=sets, sha_text=sha_text)
+
+
+def list_archive_dirs(root: Path, extra: "list[Path] | tuple" = ()) -> list[ArchiveDir]:
+    """Папки с архивами в рабочей папке (по одной на директорию бэкапа) + явно добавленные пользователем."""
+    root = Path(root)
+    out: list[ArchiveDir] = []
+    seen: set[Path] = set()
+    candidates = [p for p in sorted(root.iterdir()) if p.is_dir() and p.name not in RESERVED] if root.is_dir() else []
+    for p in [*candidates, *map(Path, extra)]:
+        rp = p.resolve()
+        if rp in seen:
+            continue
+        seen.add(rp)
+        a = read_archive_dir(p)
+        if a is not None:
+            out.append(a)
+    return out
+
+
+def index_cache_path(root: Path, arch: ArchiveDir, depth: int, set_name: str = "") -> Path:
+    """Кэш списка содержимого: меняется вместе с набором томов (sha256-файл), глубиной и выбранным архивом."""
+    import hashlib
+    key = hashlib.sha256(f"{arch.path.resolve()}|{arch.sha_text}|{depth}|{set_name}".encode()).hexdigest()[:24]
+    return Path(root) / ".state" / "restore-index" / f"{key}.tsv"
+
+
+@dataclass
+class ListEntry:
+    set: str
+    kind: str                 # d | f
+    size: int
+    path: str
+
+
+def parse_listing(text: str) -> list[ListEntry]:
+    """Разбор вывода `restore.sh --list`: «набор<TAB>тип<TAB>байт<TAB>путь»."""
+    out = []
+    for line in text.splitlines():
+        parts = line.split("\t", 3)
+        if len(parts) == 4 and parts[1] in ("d", "f") and parts[2].isdigit():
+            out.append(ListEntry(parts[0], parts[1], int(parts[2]), parts[3]))
+    return out

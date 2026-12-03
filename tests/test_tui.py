@@ -13,7 +13,7 @@ import pytest
 pytest.importorskip("textual")
 
 import tui  # noqa: E402
-from textual.widgets import Button, DataTable, Input, RichLog, SelectionList, Static, Switch, TabbedContent, TextArea  # noqa: E402
+from textual.widgets import Button, DataTable, Input, SelectionList, Static, Switch, TextArea  # noqa: E402
 
 
 class FakeRemote(tui.Remote):
@@ -543,7 +543,7 @@ def test_build_streams_output_into_journal_and_keeps_tui_open(env):
             assert app._active_tab() == "tab-log"                            # TUI сам показал журнал
             text = log_text(app)
             assert "[INFO] старт" in text and "[WARN] предупреждение" in text and "12%" not in text
-            assert f"ARGS: build" in text
+            assert "ARGS: build" in text
             levels = {t: lv for lv, t in app.log_history}
             assert levels["2026-11-08 10:00:01 [WARN] предупреждение"] == "warn"
             assert any(lv == "ok" for lv, _ in app.log_history)
